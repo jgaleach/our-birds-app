@@ -1,0 +1,90 @@
+#!/usr/bin/python3 -I
+"""Root helper for the bird app on the mic Pi.
+
+The app itself runs as the ordinary station user. This file is the only thing
+it may run as root, and it accepts only the fixed actions below.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+CONF = "/etc/birdnet/birdnet.conf"
+LIMITS = {"CONFIDENCE": (0.05, 0.99), "SENSITIVITY": (0.5, 1.5),
+          "OVERLAP": (0.0, 2.5), "SF_THRESH": (0.0005, 0.99)}
+
+
+def die(msg):
+    print(msg, file=sys.stderr)
+    raise SystemExit(2)
+
+
+def run(*cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if p.returncode:
+        die((p.stderr or p.stdout or "command failed").strip()[-300:])
+    return p.stdout
+
+
+def set_conf(pairs):
+    values = {}
+    for pair in pairs:
+        m = re.fullmatch(r"([A-Z_]+)=(\d{1,2}(?:\.\d{1,4})?)", pair)
+        if not m or m[1] not in LIMITS:
+            die("setting not allowed")
+        lo, hi = LIMITS[m[1]]
+        if not lo <= float(m[2]) <= hi:
+            die(f"{m[1]} must be between {lo} and {hi}")
+        values[m[1]] = m[2]
+    if not values:
+        die("nothing to change")
+    path = os.path.realpath(CONF)
+    st = os.stat(path)
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    for key, val in values.items():
+        hits = [i for i, l in enumerate(lines) if re.match(rf"\s*{key}\s*=", l)]
+        if hits:
+            for i in hits:
+                lines[i] = f"{key}={val}"
+        else:
+            lines.append(f"{key}={val}")
+    if not os.path.exists(path + ".before-bird-app"):
+        shutil.copy2(path, path + ".before-bird-app")
+        os.chmod(path + ".before-bird-app", 0o600)
+        os.chown(path + ".before-bird-app", st.st_uid, st.st_gid)
+    fd, tmp = tempfile.mkstemp(prefix=".birdnet.conf.", dir=os.path.dirname(path))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+        f.flush()
+        os.fchown(f.fileno(), st.st_uid, st.st_gid)
+        os.fchmod(f.fileno(), st.st_mode & 0o7777)
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    run("systemctl", "restart", "birdnet_analysis.service")
+
+
+def main():
+    action, rest = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
+    if action == "conf":
+        set_conf(rest)
+    elif rest:
+        die("unexpected argument")
+    elif action == "alsa-store":
+        run("alsactl", "store")
+    elif action == "restart-listening":
+        run("systemctl", "restart", "birdnet_recording.service", "birdnet_analysis.service")
+    elif action == "restart-stream":
+        run("systemctl", "restart", "icecast2.service")
+        run("systemctl", "restart", "livestream.service")
+    elif action in ("reboot", "poweroff"):
+        run("systemd-run", "--on-active=2", "--timer-property=AccuracySec=100ms", "systemctl", action)
+    else:
+        die("unknown action")
+    print("ok")
+
+
+if __name__ == "__main__":
+    main()

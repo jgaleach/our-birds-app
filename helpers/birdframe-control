@@ -1,0 +1,227 @@
+#!/usr/bin/python3 -I
+"""Control helper on the frame Pi.
+
+The mic Pi's app reaches this through one SSH key that can run nothing else.
+It takes a single request string and answers in JSON.
+"""
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
+
+SETUP = "/etc/birdframe-control.json"
+INTERVALS = (5, 10, 15, 30, 60, 120, 180, 360)
+HOURS = (1, 2, 3, 6, 12, 24, 48, 168)
+FORCE_UNIT = "birdframe-force"
+
+
+class Refused(Exception):
+    pass
+
+
+def sh(*cmd, check=True):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if check and p.returncode:
+        raise Refused((p.stderr or p.stdout or "command failed").strip()[-300:])
+    return p.stdout.strip()
+
+
+def setup():
+    with open(SETUP) as f:
+        return json.load(f)
+
+
+def parse_toml(text):
+    if tomllib:
+        return tomllib.loads(text)
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"""\s*(\w+)\s*=\s*("([^"]*)"|[\w.\-]+)""", line)
+        if m:
+            v = m[3] if m[3] is not None else m[2]
+            out[m[1]] = int(v) if m[3] is None and re.fullmatch(r"-?\d+", v) else v
+    return out
+
+
+def edit_toml(text, changes):
+    """Change top-level values in place and leave everything else alone."""
+    lines = text.splitlines()
+    first_table = next((i for i, l in enumerate(lines) if re.match(r"\s*\[", l)), len(lines))
+    for key, val in changes.items():
+        rendered = json.dumps(val, ensure_ascii=False)
+        for i in range(first_table):
+            m = re.match(rf"\s*{key}\s*=\s*(?:\"[^\"]*\"|[^#]*?)(\s*#.*)?$", lines[i])
+            if m:
+                lines[i] = f"{key} = {rendered}{m[1] or ''}"
+                break
+        else:
+            at = next((i + 1 for i in range(first_table) if re.match(r"\s*base_url\s*=", lines[i])), first_table)
+            lines.insert(at, f"{key} = {rendered}")
+            first_table += 1
+    new = "\n".join(lines) + "\n"
+    got = parse_toml(new)
+    for key, val in changes.items():
+        if got.get(key) != val:
+            raise Refused("the frame settings file has an unexpected layout, so nothing was changed")
+    return new
+
+
+def write_config(s, changes):
+    path = s["config"]
+    st = os.lstat(path)
+    if os.path.islink(path):
+        raise Refused("the frame settings file is a link")
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    new = edit_toml(text, changes)
+    if new == text:
+        return
+    backup = path + ".before-bird-app"
+    if not os.path.lexists(backup):
+        with open(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chown(backup, st.st_uid, st.st_gid)
+    fd, tmp = tempfile.mkstemp(prefix=".config.", dir=os.path.dirname(path))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(new)
+        f.flush()
+        os.fchown(f.fileno(), st.st_uid, st.st_gid)
+        os.fchmod(f.fileno(), st.st_mode & 0o7777)
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def set_interval(s, minutes):
+    folder = s.get("dropin", "/etc/systemd/system/birdframe.timer.d")
+    os.makedirs(folder, exist_ok=True)
+    # The blank line clears every earlier trigger, so all three are set again.
+    with open(os.path.join(folder, "zz-bird-app.conf"), "w") as f:
+        f.write("# Written by the bird app\n[Timer]\nOnUnitActiveSec=\nOnActiveSec=2min\n"
+                f"OnBootSec=2min\nOnUnitActiveSec={minutes}min\n")
+    sh("systemctl", "daemon-reload")
+    sh("systemctl", "enable", "birdframe.timer", check=False)
+    sh("systemctl", "restart", "birdframe.timer")
+
+
+def minutes_of(text):
+    units = {"d": 1440, "day": 1440, "h": 60, "hour": 60, "min": 1, "s": 1 / 60}
+    return round(sum(float(n) * units.get(u, 0) for n, u in re.findall(r"([\d.]+)\s*([a-z]+)", text)))
+
+
+def status(s):
+    with open(s["config"], encoding="utf-8") as f:
+        cfg = parse_toml(f.read())
+    try:
+        with open(s["state"]) as f:
+            last = int(json.load(f).get("last_refresh") or 0)
+    except Exception:
+        last = 0
+    timers = sh("systemctl", "show", "birdframe.timer", "-p", "TimersMonotonic", check=False)
+    m = re.search(r"OnUnitActiveUSec=([^;]+);", timers)
+    nxt = None
+    try:
+        rows = json.loads(sh("systemctl", "list-timers", "birdframe.timer", "--output=json", check=False) or "[]")
+        nxt = int(rows[0]["next"]) // 1_000_000 or None if rows else None
+    except Exception:
+        pass
+    drawing = any(sh("systemctl", "is-active", u, check=False) in ("active", "activating")
+                  for u in (FORCE_UNIT + ".service", "birdframe.service"))
+    log = ""
+    try:
+        with open(s.get("log", "/run/birdframe-force.log"), errors="replace") as f:
+            log = [l.strip() for l in f.read()[-3000:].splitlines() if l.strip()][-1]
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as f:
+            temp = round(int(f.read()) / 1000, 1)
+    except Exception:
+        temp = None
+    with open("/proc/uptime") as f:
+        up = int(float(f.read().split()[0]))
+    return {"hours": cfg.get("hours", 24), "subtitle": cfg.get("shoot_subtitle") or "",
+            "quiet_start": cfg.get("quiet_start", 0), "quiet_end": cfg.get("quiet_end", 0),
+            "interval": minutes_of(m[1]) if m else None,
+            "timer_on": sh("systemctl", "is-active", "birdframe.timer", check=False) == "active",
+            "last_refresh": last, "next_check": nxt, "refreshing": drawing, "last_message": log,
+            "temp": temp, "uptime": up, "now": int(time.time())}
+
+
+def refresh(s):
+    if sh("systemctl", "is-active", FORCE_UNIT + ".service", check=False) in ("active", "activating"):
+        return
+    log = s.get("log", "/run/birdframe-force.log")
+    with open(log, "w"):
+        pass
+    cmd = [s["python"], s["display"], "--config", s["config"], "--force"]
+    with open(s["display"], encoding="utf-8") as f:
+        if "--wait-lock" in f.read():
+            cmd.append("--wait-lock")
+    sh("systemctl", "reset-failed", FORCE_UNIT + ".service", check=False)
+    sh("systemd-run", f"--unit={FORCE_UNIT}", "--collect", f"--uid={s['user']}",
+       f"--working-directory={os.path.dirname(s['display'])}", "--setenv=PYTHONUNBUFFERED=1",
+       f"--setenv=HOME={pwd.getpwnam(s['user']).pw_dir}",
+       "-p", "TimeoutStartSec=600", "-p", "RuntimeMaxSec=600", "-p", f"StandardOutput=append:{log}",
+       "-p", f"StandardError=append:{log}", *cmd)
+
+
+def change(s, words):
+    conf, interval = {}, None
+    for w in words:
+        m = re.fullmatch(r"(hours|interval|quiet_start|quiet_end|subtitle)=([A-Za-z0-9_]{1,48})", w)
+        if not m:
+            raise Refused("setting not allowed")
+        k, v = m[1], m[2]
+        if k == "subtitle":
+            conf["shoot_subtitle"] = v.replace("_", " ")
+            continue
+        if not v.isdigit():
+            raise Refused("setting not allowed")
+        n = int(v)
+        if k == "hours" and n in HOURS:
+            conf["hours"] = n
+        elif k == "interval" and n in INTERVALS:
+            interval = n
+        elif k.startswith("quiet") and 0 <= n <= 23:
+            conf[k] = n
+        else:
+            raise Refused(f"{k} can't be {n}")
+    if conf:
+        write_config(s, conf)
+    if interval:
+        set_interval(s, interval)
+
+
+def main():
+    words = (sys.argv[1] if len(sys.argv) == 2 else "").split()
+    try:
+        s = setup()
+        action = words[0] if words else ""
+        if action == "set" and len(words) > 1:
+            change(s, words[1:])
+        elif action == "refresh" and len(words) == 1:
+            refresh(s)
+        elif action in ("reboot", "poweroff") and len(words) == 1:
+            sh("systemd-run", "--on-active=2", "--timer-property=AccuracySec=100ms", "systemctl", action)
+            print(json.dumps({"ok": True}))
+            return
+        elif action != "status" or len(words) != 1:
+            raise Refused("request not allowed")
+        print(json.dumps({"ok": True, **status(s)}))
+    except Refused as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}))
+
+
+if __name__ == "__main__":
+    main()
